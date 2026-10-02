@@ -1,0 +1,43 @@
+{
+  "name": "gmail-mcp",
+  "version": "0.1.0",
+  "description": "Local MCP server for several Gmail accounts, with reply-from-alias support.",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "gmail-mcp": "dist/index.js"
+  },
+  "engines": {
+    "node": ">=22.12"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "start": "node dist/index.js",
+    "login": "node dist/cli/login.js",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint .",
+    "format": "prettier --write .",
+    "test": "vitest run",
+    "check": "npm run typecheck && npm run lint && npm test"
+  },
+  "dependencies": {
+    "@googleapis/gmail": "^22.0.1",
+    "@modelcontextprotocol/sdk": "^1.31.0",
+    "google-auth-library": "^11.1.0",
+    "zod": "^4.6.5"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "@types/node": "^22.20.5",
+    "eslint": "^10.11.0",
+    "prettier": "^3.9.9",
+    "typescript": "~6.0.3",
+    "typescript-eslint": "^8.71.0",
+    "vitest": "^5.0.3"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/maxhuk/gmail-mcp.git"
+  }
+}
