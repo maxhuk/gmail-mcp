@@ -64,6 +64,33 @@ const customerWithScreenshot = messageWithAttachment(
   { id: 'abc123' },
 );
 
+/** A message whose body parts Gmail may return by attachmentId instead of inline data. */
+function multipart(
+  id: string | undefined,
+  parts: gmail_v1.Schema$MessagePart[],
+  headers: Record<string, string> = {},
+): gmail_v1.Schema$Message {
+  return {
+    ...(id ? { id } : {}),
+    threadId: 'thread-1',
+    labelIds: ['INBOX'],
+    payload: {
+      mimeType: 'multipart/alternative',
+      headers: Object.entries(headers).map(([name, value]) => ({ name, value })),
+      parts,
+    },
+  };
+}
+
+const bigPlain = (attachmentId: string): gmail_v1.Schema$MessagePart => ({
+  mimeType: 'text/plain',
+  body: { attachmentId, size: 9000 },
+});
+const bigHtml = (attachmentId: string): gmail_v1.Schema$MessagePart => ({
+  mimeType: 'text/html',
+  body: { attachmentId, size: 9000 },
+});
+
 interface UploadRequest {
   id?: string;
   requestBody: { id?: string; message: { threadId?: string } };
@@ -145,6 +172,13 @@ describe('GmailService', () => {
   });
 
   afterEach(() => cleanup());
+
+  const threadOf = (...messages: gmail_v1.Schema$Message[]) =>
+    api.users.threads.get.mockResolvedValue({ data: { id: 'thread-1', messages } });
+  const fetchedIds = () =>
+    api.users.messages.attachments.get.mock.calls.map(
+      (call: unknown[]) => (call[0] as { id: string }).id,
+    );
 
   it('lists accounts with only usable send-as addresses', async () => {
     expect(await service.listAccounts()).toEqual([
@@ -362,6 +396,273 @@ describe('GmailService', () => {
       expect(result.attachments).toEqual([]);
       expect(updateRequest().attachments).toEqual([]);
       expect(api.users.messages.attachments.get).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('getThread', () => {
+    it('fetches an HTML body that Gmail returns by attachmentId', async () => {
+      const large: gmail_v1.Schema$Message = {
+        id: 'big-1',
+        threadId: 'thread-1',
+        labelIds: ['INBOX'],
+        payload: {
+          mimeType: 'multipart/alternative',
+          headers: [{ name: 'Subject', value: 'Rückfrage' }],
+          parts: [
+            { partId: '0', mimeType: 'TEXT/HTML', body: { attachmentId: 'body-1', size: 9000 } },
+          ],
+        },
+      };
+      api.users.threads.get.mockResolvedValue({ data: { id: 'thread-1', messages: [large] } });
+      api.users.messages.attachments.get.mockResolvedValue({
+        data: { data: encode('<p>Welche Gr&ouml;&szlig;e?</p><p>Danke</p>') },
+      });
+
+      const thread = await service.getThread('owner@example.com', 'thread-1', 8000);
+
+      expect(api.users.messages.attachments.get).toHaveBeenCalledWith({
+        userId: 'me',
+        messageId: 'big-1',
+        id: 'body-1',
+      });
+      expect(thread.messages[0]?.text).toContain('Danke');
+      expect(thread.messages[0]?.attachments).toEqual([]);
+    });
+
+    it('does not fetch bodies that are already inline', async () => {
+      await service.getThread('owner@example.com', 'thread-1', 8000);
+      expect(api.users.messages.attachments.get).not.toHaveBeenCalled();
+    });
+
+    it('fetches only the text/plain part when it has text', async () => {
+      threadOf(multipart('big-1', [bigPlain('plain-1'), bigHtml('html-1')]));
+      api.users.messages.attachments.get.mockResolvedValue({ data: { data: encode('Plain') } });
+
+      const thread = await service.getThread('owner@example.com', 'thread-1', 8000);
+
+      expect(fetchedIds()).toEqual(['plain-1']);
+      expect(thread.messages[0]?.text).toBe('Plain');
+    });
+
+    it('fetches the text/html part after a blank text/plain part', async () => {
+      threadOf(multipart('big-1', [bigPlain('plain-1'), bigHtml('html-1')]));
+      api.users.messages.attachments.get
+        .mockResolvedValueOnce({ data: { data: encode(' \r\n ') } })
+        .mockResolvedValueOnce({ data: { data: encode('<p>From HTML</p>') } });
+
+      const thread = await service.getThread('owner@example.com', 'thread-1', 8000);
+
+      expect(fetchedIds()).toEqual(['plain-1', 'html-1']);
+      expect(thread.messages[0]?.text).toBe('From HTML');
+    });
+
+    it('returns an empty body instead of failing when a fetch is rejected', async () => {
+      threadOf(multipart('big-1', [bigPlain('plain-1')]), customerMessage);
+      api.users.messages.attachments.get.mockRejectedValue(new Error('429 Too Many Requests'));
+
+      const thread = await service.getThread('owner@example.com', 'thread-1', 8000);
+
+      expect(thread.messages.map((m) => m.text)).toEqual(['', 'Help please']);
+    });
+
+    it('does not mutate the message Gmail returned', async () => {
+      const original = multipart('big-1', [bigPlain('plain-1'), bigHtml('html-1')]);
+      const snapshot = structuredClone(original);
+      threadOf(original);
+      api.users.messages.attachments.get.mockResolvedValue({ data: { data: encode('Plain') } });
+
+      await service.getThread('owner@example.com', 'thread-1', 8000);
+
+      expect(original).toEqual(snapshot);
+    });
+
+    it('fetches a text part nested two levels deep', async () => {
+      threadOf(
+        multipart('big-1', [
+          {
+            mimeType: 'multipart/related',
+            parts: [{ mimeType: 'multipart/alternative', parts: [bigPlain('deep-1')] }],
+          },
+        ]),
+      );
+      api.users.messages.attachments.get.mockResolvedValue({ data: { data: encode('Deep') } });
+
+      const thread = await service.getThread('owner@example.com', 'thread-1', 8000);
+
+      expect(fetchedIds()).toEqual(['deep-1']);
+      expect(thread.messages[0]?.text).toBe('Deep');
+    });
+
+    it('does not fetch a part that has both data and an attachmentId', async () => {
+      threadOf(
+        multipart('big-1', [
+          { mimeType: 'text/plain', body: { data: encode('Inline'), attachmentId: 'x' } },
+        ]),
+      );
+
+      const thread = await service.getThread('owner@example.com', 'thread-1', 8000);
+
+      expect(api.users.messages.attachments.get).not.toHaveBeenCalled();
+      expect(thread.messages[0]?.text).toBe('Inline');
+    });
+
+    it('does not fetch a text part with a filename; it stays an attachment', async () => {
+      threadOf(
+        multipart('big-1', [
+          { partId: '1', mimeType: 'text/plain', filename: 'log.txt', body: { attachmentId: 'f' } },
+        ]),
+      );
+
+      const thread = await service.getThread('owner@example.com', 'thread-1', 8000);
+
+      expect(api.users.messages.attachments.get).not.toHaveBeenCalled();
+      expect(thread.messages[0]?.attachments.map((file) => file.filename)).toEqual(['log.txt']);
+    });
+
+    it('does not fetch for a message without an id', async () => {
+      threadOf(multipart(undefined, [bigPlain('plain-1')]));
+
+      const thread = await service.getThread('owner@example.com', 'thread-1', 8000);
+
+      expect(api.users.messages.attachments.get).not.toHaveBeenCalled();
+      expect(thread.messages[0]?.text).toBe('');
+    });
+
+    it('does not fetch text parts of a forwarded message after the body', async () => {
+      threadOf(
+        multipart('big-1', [
+          bigPlain('plain-1'),
+          { mimeType: 'message/rfc822', parts: [bigPlain('fwd-plain'), bigHtml('fwd-html')] },
+        ]),
+      );
+      api.users.messages.attachments.get.mockResolvedValue({ data: { data: encode('Body') } });
+
+      await service.getThread('owner@example.com', 'thread-1', 8000);
+
+      expect(fetchedIds()).toEqual(['plain-1']);
+    });
+
+    it('fetches the bodies of at most 5 messages at a time', async () => {
+      threadOf(...Array.from({ length: 12 }, (_, i) => multipart(`m-${i}`, [bigPlain(`p-${i}`)])));
+      let inFlight = 0;
+      let maxInFlight = 0;
+      api.users.messages.attachments.get.mockImplementation(async () => {
+        maxInFlight = Math.max(maxInFlight, ++inFlight);
+        await new Promise((resolve) => setTimeout(resolve, 1));
+        inFlight--;
+        return { data: { data: encode('Text') } };
+      });
+
+      const thread = await service.getThread('owner@example.com', 'thread-1', 8000);
+
+      expect(thread.messages).toHaveLength(12);
+      expect(maxInFlight).toBe(5);
+    });
+  });
+
+  describe('large bodies in replies and drafts', () => {
+    const largeOriginal = multipart('msg-1', [bigPlain('orig-1')], {
+      From: 'Jane <jane@example.com>',
+      To: 'support@example.com',
+      'Delivered-To': 'owner@example.com',
+      Subject: 'Cannot log in',
+      'Message-ID': '<abc@mail.example.com>',
+      Date: 'Wed, 1 Oct 2026 10:00:00 +0200',
+    });
+
+    it('quotes a large original body in a new reply draft', async () => {
+      api.users.messages.get.mockResolvedValue({ data: largeOriginal });
+      api.users.messages.attachments.get.mockResolvedValue({ data: { data: encode('Big help') } });
+
+      await service.createDraft('owner@example.com', { body: 'Hi', replyToMessageId: 'msg-1' });
+
+      expect(fetchedIds()).toEqual(['orig-1']);
+      expect(upload(api.users.drafts.create).body).toContain('> Big help');
+    });
+
+    it('leaves the quote out of a new reply draft when the fetch is rejected', async () => {
+      api.users.messages.get.mockResolvedValue({ data: largeOriginal });
+      api.users.messages.attachments.get.mockRejectedValue(new Error('503'));
+
+      const result = await service.createDraft('owner@example.com', {
+        body: 'Hi',
+        replyToMessageId: 'msg-1',
+      });
+
+      expect(result).toMatchObject({ draftId: 'draft-1', to: ['jane@example.com'] });
+      expect(result.quoteOmitted).toBe(true);
+      expect(upload(api.users.drafts.create).body).toBe('Hi');
+    });
+
+    it('does not report an omitted quote when the reply asks for none', async () => {
+      api.users.messages.get.mockResolvedValue({ data: largeOriginal });
+      api.users.messages.attachments.get.mockRejectedValue(new Error('503'));
+
+      const result = await service.createDraft('owner@example.com', {
+        body: 'Hi',
+        replyToMessageId: 'msg-1',
+        quoteOriginal: false,
+      });
+
+      expect(result).not.toHaveProperty('quoteOmitted');
+    });
+
+    it('re-quotes a large original body when a draft gets a new body', async () => {
+      threadOf(largeOriginal);
+      api.users.messages.attachments.get.mockResolvedValue({ data: { data: encode('Big help') } });
+
+      await service.updateDraft('owner@example.com', 'draft-1', { body: 'New text' });
+
+      expect(fetchedIds()).toEqual(['orig-1']);
+      expect(upload(api.users.drafts.update).body).toContain('> Big help');
+    });
+
+    it('leaves the quote out of an updated draft when the fetch is rejected', async () => {
+      threadOf(largeOriginal);
+      api.users.messages.attachments.get.mockRejectedValue(new Error('503'));
+
+      const result = await service.updateDraft('owner@example.com', 'draft-1', {
+        body: 'New text',
+      });
+
+      expect(result.quoteOmitted).toBe(true);
+      expect(upload(api.users.drafts.update).body).toBe('New text');
+    });
+
+    it('keeps a large draft body when only recipients change', async () => {
+      const largeDraft = multipart('msg-2', [bigPlain('draft-body')], {
+        From: 'Support Team <support@example.com>',
+        To: 'jane@example.com',
+        Subject: 'Re: Cannot log in',
+        'In-Reply-To': '<abc@mail.example.com>',
+      });
+      api.users.drafts.get.mockResolvedValue({ data: { id: 'draft-1', message: largeDraft } });
+      api.users.messages.attachments.get.mockResolvedValue({
+        data: { data: encode('Long draft text') },
+      });
+
+      await service.updateDraft('owner@example.com', 'draft-1', { cc: ['boss@example.com'] });
+
+      expect(api.users.messages.attachments.get).toHaveBeenCalledWith({
+        userId: 'me',
+        messageId: 'msg-2',
+        id: 'draft-body',
+      });
+      expect(upload(api.users.drafts.update).body).toBe('Long draft text');
+    });
+
+    it('refuses to change a draft whose large body cannot be read', async () => {
+      const largeDraft = multipart('msg-2', [bigPlain('draft-body')], {
+        From: 'Support Team <support@example.com>',
+        To: 'jane@example.com',
+      });
+      api.users.drafts.get.mockResolvedValue({ data: { id: 'draft-1', message: largeDraft } });
+      api.users.messages.attachments.get.mockRejectedValue(new Error('500'));
+
+      await expect(
+        service.updateDraft('owner@example.com', 'draft-1', { cc: ['boss@example.com'] }),
+      ).rejects.toThrow('Could not read the draft body; the draft was not changed.');
+      expect(api.users.drafts.update).not.toHaveBeenCalled();
     });
   });
 

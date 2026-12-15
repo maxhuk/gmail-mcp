@@ -14,7 +14,9 @@ import {
   extractBody,
   headerValue,
   headerValues,
+  findBodyParts,
   htmlToText,
+  needsHtml,
   type AttachmentInfo,
 } from './parse.js';
 import { planReply, quoteOriginal, requireSendAs, type OriginalMessage } from './reply.js';
@@ -23,6 +25,8 @@ import { planReply, quoteOriginal, requireSendAs, type OriginalMessage } from '.
 const SEND_AS_TTL_MS = 10 * 60 * 1000;
 /** threads.get costs 10 quota units; Gmail allows ~250 units per user per second. */
 const SEARCH_CONCURRENCY = 5;
+/** Messages whose bodies are fetched in parallel; bounds concurrent requests under Gmail's per-user limit. */
+const BODY_FETCH_CONCURRENCY = 5;
 const SUMMARY_HEADERS = ['From', 'To', 'Subject', 'Date'];
 /** Gmail's limit for the combined size of a message's attachments. */
 const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
@@ -105,6 +109,8 @@ export interface DraftResult {
   readonly subject: string;
   readonly attachments: { filename: string; sizeBytes: number }[];
   readonly reviewUrl: string;
+  /** Set when the quote was left out because the original's text could not be read. */
+  readonly quoteOmitted?: true;
 }
 
 /** Fields to change on an existing draft; anything omitted is kept. */
@@ -262,11 +268,16 @@ export class GmailService {
     const email = await this.resolveAccount(account);
     const api = await this.clients.clientFor(email);
     const { data } = await api.users.threads.get({ userId: 'me', id: threadId, format: 'full' });
+    const messages = await mapWithConcurrency(
+      data.messages ?? [],
+      BODY_FETCH_CONCURRENCY,
+      async (message) => (await withFetchedBody(api, message)).message,
+    );
 
     return {
       account: email,
       threadId,
-      messages: (data.messages ?? []).map((message) => toMessageView(message, maxBodyChars)),
+      messages: messages.map((message) => toMessageView(message, maxBodyChars)),
     };
   }
 
@@ -275,9 +286,13 @@ export class GmailService {
     const api = await this.clients.clientFor(email);
     const sendAs = await this.sendAs(email);
 
-    const { envelope, body } = input.replyToMessageId
+    const { envelope, body, quoteOmitted } = input.replyToMessageId
       ? await this.replyEnvelope(api, sendAs, input.replyToMessageId, input)
-      : { envelope: newMessageEnvelope(sendAs, input, account), body: input.body };
+      : {
+          envelope: newMessageEnvelope(sendAs, input, account),
+          body: input.body,
+          quoteOmitted: false,
+        };
 
     const recipients: Recipients = {
       to: input.to ?? envelope.to,
@@ -292,7 +307,7 @@ export class GmailService {
     });
     if (!data.id) throw new Error('Gmail did not return a draft id.');
 
-    return toDraftResult(email, data.id, envelope, recipients, attachments);
+    return toDraftResult(email, data.id, envelope, recipients, attachments, quoteOmitted);
   }
 
   /** Edits a draft in place: the draft id stays the same, unspecified fields are kept. */
@@ -306,14 +321,16 @@ export class GmailService {
     if (!data.message || !draftMessageId) {
       throw new UserFacingError(`Draft ${draftId} has no message.`);
     }
-    const current = readDraft(data.message);
+    const current = readDraft(
+      input.body === undefined ? await draftWithBody(api, data.message) : data.message,
+    );
 
     const isReply = current.inReplyTo !== undefined;
     if (isReply && input.subject !== undefined) throw subjectOnReplyError();
 
-    const body =
+    const { body, quoteOmitted } =
       input.body === undefined
-        ? current.text
+        ? { body: current.text, quoteOmitted: false }
         : await this.withQuote(api, current, input.body, isReply && (input.quoteOriginal ?? true));
 
     const envelope: Envelope = compact({
@@ -349,7 +366,7 @@ export class GmailService {
       media: upload.media,
     });
 
-    return toDraftResult(email, draftId, envelope, recipients, attachments);
+    return toDraftResult(email, draftId, envelope, recipients, attachments, quoteOmitted);
   }
 
   /** Downloads one attachment into the inbox folder and returns where it is. */
@@ -443,31 +460,38 @@ export class GmailService {
     sendAs: readonly SendAsAddress[],
     messageId: string,
     input: DraftInput,
-  ): Promise<{ envelope: Envelope; body: string }> {
+  ): Promise<{ envelope: Envelope; body: string; quoteOmitted: boolean }> {
     if (input.subject !== undefined) throw subjectOnReplyError();
 
     const { data } = await api.users.messages.get({ userId: 'me', id: messageId, format: 'full' });
-    const original = toOriginalMessage(data);
+    const { message, failed } = await withFetchedBody(api, data);
+    const original = toOriginalMessage(message);
     const plan = planReply(original, sendAs, {
       replyAll: input.replyAll ?? false,
       ...(input.from ? { from: input.from } : {}),
     });
 
-    const quote = (input.quoteOriginal ?? true) ? `\n\n${quoteOriginal(original)}` : '';
+    // Headers are enough to plan the reply; only the quote needs the original's text.
+    const wantsQuote = input.quoteOriginal ?? true;
+    const quote = wantsQuote && !failed ? `\n\n${quoteOriginal(original)}` : '';
     return {
       envelope: { ...plan, ...(data.threadId ? { threadId: data.threadId } : {}) },
       body: input.body + quote,
+      quoteOmitted: wantsQuote && failed,
     };
   }
 
-  /** Appends the quote of the message a reply draft answers, found by its Message-ID in the thread. */
+  /**
+   * Appends the quote of the message a reply draft answers, found by its Message-ID in the thread.
+   * Omits the quote and sets `quoteOmitted` if the original's text cannot be read.
+   */
   private async withQuote(
     api: gmail_v1.Gmail,
     draft: ExistingDraft,
     body: string,
     quote: boolean,
-  ): Promise<string> {
-    if (!quote || !draft.threadId) return body;
+  ): Promise<{ body: string; quoteOmitted: boolean }> {
+    if (!quote || !draft.threadId) return { body, quoteOmitted: false };
 
     const { data } = await api.users.threads.get({
       userId: 'me',
@@ -477,7 +501,10 @@ export class GmailService {
     const original = (data.messages ?? []).find(
       (message) => headerValue(message.payload, 'Message-ID') === draft.inReplyTo,
     );
-    return original ? `${body}\n\n${quoteOriginal(toOriginalMessage(original))}` : body;
+    if (!original) return { body, quoteOmitted: false };
+    const { message, failed } = await withFetchedBody(api, original);
+    if (failed) return { body, quoteOmitted: true };
+    return { body: `${body}\n\n${quoteOriginal(toOriginalMessage(message))}`, quoteOmitted: false };
   }
 
   private sendAs(email: string): Promise<SendAsAddress[]> {
@@ -578,6 +605,7 @@ function toDraftResult(
   envelope: Envelope,
   recipients: Recipients,
   attachments: readonly OutgoingAttachment[],
+  quoteOmitted: boolean,
 ): DraftResult {
   return {
     account,
@@ -592,6 +620,7 @@ function toDraftResult(
       sizeBytes: file.content.length,
     })),
     reviewUrl: `https://mail.google.com/mail/u/${account}/#drafts`,
+    ...(quoteOmitted ? { quoteOmitted: true as const } : {}),
   };
 }
 
@@ -623,6 +652,80 @@ async function keptAttachments(
         };
       }),
   );
+}
+
+/**
+ * Loads body parts that Gmail returns by attachmentId instead of inline data (large bodies).
+ * Fetches only what `findBodyParts` selects: text/plain, then text/html if the plain text is blank.
+ * Returns a copy; the input is not mutated.
+ * A failed fetch leaves its part unloaded and sets `failed`; the text may then be empty or incomplete.
+ */
+async function withFetchedBody(
+  api: gmail_v1.Gmail,
+  message: gmail_v1.Schema$Message,
+): Promise<FetchedBody> {
+  const messageId = message.id;
+  if (!messageId || !message.payload) return { message, failed: false };
+
+  let failed = false;
+  const fetched = new Map<gmail_v1.Schema$MessagePart, gmail_v1.Schema$MessagePart>();
+  const load = async (part: gmail_v1.Schema$MessagePart): Promise<gmail_v1.Schema$MessagePart> => {
+    const attachmentId = part.body?.attachmentId;
+    if (part.body?.data || !attachmentId) return part;
+    try {
+      const { data } = await api.users.messages.attachments.get({
+        userId: 'me',
+        messageId,
+        id: attachmentId,
+      });
+      const loaded = { ...part, body: { ...part.body, data: data.data ?? '' } };
+      fetched.set(part, loaded);
+      return loaded;
+    } catch {
+      failed = true;
+      return part;
+    }
+  };
+
+  const { plain, html } = findBodyParts(message.payload);
+  const plainPart = plain && (await load(plain));
+  if (html && needsHtml(plainPart)) await load(html);
+
+  if (fetched.size === 0) return { message, failed };
+  return { message: { ...message, payload: replaceParts(message.payload, fetched) }, failed };
+}
+
+interface FetchedBody {
+  readonly message: gmail_v1.Schema$Message;
+  /** True when a body part could not be fetched. */
+  readonly failed: boolean;
+}
+
+/**
+ * Returns the draft with its body loaded.
+ * Throws if the body cannot be read, so the draft is never saved with its text erased.
+ */
+async function draftWithBody(
+  api: gmail_v1.Gmail,
+  draft: gmail_v1.Schema$Message,
+): Promise<gmail_v1.Schema$Message> {
+  const { message, failed } = await withFetchedBody(api, draft);
+  if (failed) {
+    throw new UserFacingError('Could not read the draft body; the draft was not changed.');
+  }
+  return message;
+}
+
+/** Copies the part tree with some parts replaced; unchanged subtrees are shared. */
+function replaceParts(
+  part: gmail_v1.Schema$MessagePart,
+  replacements: ReadonlyMap<gmail_v1.Schema$MessagePart, gmail_v1.Schema$MessagePart>,
+): gmail_v1.Schema$MessagePart {
+  const replaced = replacements.get(part);
+  if (replaced) return replaced;
+  if (!part.parts) return part;
+  const parts = part.parts.map((child) => replaceParts(child, replacements));
+  return parts.every((child, index) => child === part.parts?.[index]) ? part : { ...part, parts };
 }
 
 /** Returns the bytes of a file part: inline data, or fetched by attachmentId for larger files. */

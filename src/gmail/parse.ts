@@ -27,34 +27,55 @@ export function headerValue(part: MessagePart | undefined, name: string): string
   return headerValues(part, name)[0];
 }
 
-/** Returns the readable text of a message: text/plain if present, otherwise text/html converted to text. */
-export function extractBody(payload: MessagePart | undefined): MessageBody {
-  let plain: string | undefined;
-  let html: string | undefined;
-  const attachments: AttachmentInfo[] = [];
+export interface BodyParts {
+  readonly plain?: MessagePart;
+  readonly html?: MessagePart;
+}
 
+/**
+ * The first text/plain and first text/html part without a filename, in message order.
+ * MIME types match case-insensitively. Single source for which parts form the message text.
+ */
+export function findBodyParts(payload: MessagePart | undefined): BodyParts {
+  let plain: MessagePart | undefined;
+  let html: MessagePart | undefined;
   const visit = (part: MessagePart): void => {
-    const mimeType = part.mimeType ?? '';
-    if (part.filename) {
-      attachments.push({
-        partId: part.partId ?? '',
-        filename: part.filename,
-        mimeType,
-        sizeBytes: part.body?.size ?? 0,
-      });
-    } else if (mimeType === 'text/plain' && plain === undefined && part.body?.data) {
-      plain = decodeBase64Url(part.body.data);
-    } else if (mimeType === 'text/html' && html === undefined && part.body?.data) {
-      html = decodeBase64Url(part.body.data);
+    if (!part.filename) {
+      const mimeType = (part.mimeType ?? '').toLowerCase();
+      if (mimeType === 'text/plain') plain ??= part;
+      else if (mimeType === 'text/html') html ??= part;
     }
     part.parts?.forEach(visit);
   };
-
   if (payload) visit(payload);
+  return { ...(plain ? { plain } : {}), ...(html ? { html } : {}) };
+}
 
+/** Decoded inline data of a part; '' if the part or its data is missing. */
+export function partText(part: MessagePart | undefined): string {
+  return part?.body?.data ? decodeBase64Url(part.body.data) : '';
+}
+
+/**
+ * True when the text/plain part is missing, empty or blank, so the HTML part must be read.
+ * Helpdesk mail often sends a blank text/plain alternative next to the real HTML body.
+ */
+export function needsHtml(plain: MessagePart | undefined): boolean {
+  return partText(plain).trim() === '';
+}
+
+/** Readable text of a message: the text/plain part, or the converted HTML if the plain text is blank. */
+export function extractBody(payload: MessagePart | undefined): MessageBody {
+  const { plain, html } = findBodyParts(payload);
+  const text = needsHtml(plain) ? (html ? htmlToText(partText(html)) : '') : partText(plain);
   return {
-    text: (plain ?? (html === undefined ? '' : htmlToText(html))).trim(),
-    attachments,
+    text: text.trim(),
+    attachments: attachmentParts(payload).map((part) => ({
+      partId: part.partId ?? '',
+      filename: part.filename ?? '',
+      mimeType: part.mimeType ?? '',
+      sizeBytes: part.body?.size ?? 0,
+    })),
   };
 }
 
@@ -86,7 +107,7 @@ const HTML_ENTITIES: Record<string, string> = {
 /** A deliberately small HTML-to-text conversion: good enough to read an email, not a renderer. */
 export function htmlToText(html: string): string {
   return html
-    .replace(/<(script|style|head)[^>]*>[\s\S]*?<\/\1>/gi, '')
+    .replace(/<(script|style|head)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, '')
     .replace(/<br\s*\/?>/gi, '\n')
     .replace(/<\/(p|div|li|tr|h[1-6])>/gi, '\n')
     .replace(/<[^>]+>/g, '')

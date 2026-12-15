@@ -109,7 +109,9 @@ export function createServer(service: GmailService, folders: AttachmentFolders):
       description:
         'Creates a plain-text draft; nothing is sent. With replyToMessageId it becomes a threaded reply: ' +
         'recipients, subject and the From alias are derived from the original message. ' +
-        'Pass "from" only to override the alias choice.',
+        'Pass "from" only to override the alias choice. ' +
+        'If the original cannot be read, the quote is left out and the result has quoteOmitted: true; ' +
+        'tell the user.',
       inputSchema: {
         account,
         body: z.string().min(1).describe('Plain text. No Markdown.'),
@@ -135,7 +137,9 @@ export function createServer(service: GmailService, folders: AttachmentFolders):
       description:
         'Edits an existing draft in place; the draftId stays the same. Pass only what changes. ' +
         'A new body replaces the old text entirely; reply drafts get the original quoted again underneath. ' +
-        'Existing attachments are kept unless listed in removeAttachments.',
+        'Existing attachments are kept unless listed in removeAttachments. ' +
+        'If the original cannot be read, the quote is left out and the result has quoteOmitted: true; ' +
+        'tell the user.',
       inputSchema: {
         account,
         draftId: z.string().min(1),
